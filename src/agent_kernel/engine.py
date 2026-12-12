@@ -4,23 +4,34 @@ from collections.abc import Mapping, Sequence
 from agent_kernel.agents import Agent
 from agent_kernel.contracts import Task, TaskResult
 from agent_kernel.lifecycle import ExecutionRecord, TaskStatus
+from agent_kernel.store import (
+    DuplicateTaskError as DuplicateTaskError,
+)
+from agent_kernel.store import (
+    ExecutionStore,
+    InMemoryExecutionStore,
+)
 
 
 class UnknownAgentError(LookupError):
     pass
 
 
-class DuplicateTaskError(ValueError):
-    pass
-
-
 class Orchestrator:
-    def __init__(self, agents: Mapping[str, Agent]) -> None:
+    def __init__(
+        self,
+        agents: Mapping[str, Agent],
+        *,
+        store: ExecutionStore | None = None,
+    ) -> None:
         self._agents = dict(agents)
-        self._executions: dict[str, ExecutionRecord] = {}
+
+        self._store: ExecutionStore = (
+            store if store is not None else InMemoryExecutionStore()
+        )
 
     def get_execution(self, task_id: str) -> ExecutionRecord:
-        return self._executions[task_id]
+        return self._store.get(task_id)
 
     def _transition(
         self,
@@ -29,15 +40,18 @@ class Orchestrator:
         *,
         error: str | None = None,
     ) -> None:
-        record = self._executions[task_id]
-
-        self._executions[task_id] = record.transition(
+        self._store.transition(
+            task_id,
             status,
             error=error,
         )
 
     async def execute(self, task: Task) -> TaskResult:
-        if task.task_id in self._executions:
+        try:
+            self._store.get(task.task_id)
+        except KeyError:
+            pass
+        else:
             raise DuplicateTaskError(task.task_id)
 
         try:
@@ -45,7 +59,7 @@ class Orchestrator:
         except KeyError as exc:
             raise UnknownAgentError(task.agent_id) from exc
 
-        self._executions[task.task_id] = ExecutionRecord.create(
+        self._store.create(
             task.task_id,
             task.agent_id,
         )
@@ -62,7 +76,10 @@ class Orchestrator:
             )
 
         except asyncio.CancelledError:
-            self._transition(task.task_id, TaskStatus.CANCELLED)
+            self._transition(
+                task.task_id,
+                TaskStatus.CANCELLED,
+            )
             raise
 
         except Exception as exc:
@@ -73,7 +90,10 @@ class Orchestrator:
             )
             raise
 
-        self._transition(task.task_id, TaskStatus.SUCCEEDED)
+        self._transition(
+            task.task_id,
+            TaskStatus.SUCCEEDED,
+        )
 
         return result
 
