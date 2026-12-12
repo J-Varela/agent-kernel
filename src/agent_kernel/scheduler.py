@@ -5,6 +5,12 @@ from collections.abc import Sequence
 from agent_kernel.contracts import TaskResult
 from agent_kernel.engine import DuplicateTaskError, Orchestrator
 from agent_kernel.graph import WorkflowTask, topological_order
+from agent_kernel.outcomes import (
+    BlockedOutcome,
+    FailedOutcome,
+    SucceededOutcome,
+    WorkflowOutcome,
+)
 
 
 async def execute_workflow(
@@ -13,6 +19,45 @@ async def execute_workflow(
     *,
     max_concurrency: int = 4,
 ) -> dict[str, TaskResult]:
+    outcomes = await _schedule(
+        engine,
+        nodes,
+        max_concurrency=max_concurrency,
+        fail_fast=True,
+    )
+
+    results: dict[str, TaskResult] = {}
+
+    for task_id, outcome in outcomes.items():
+        if not isinstance(outcome, SucceededOutcome):
+            raise RuntimeError("Unexpected fail-fast outcome")
+
+        results[task_id] = outcome.result
+
+    return results
+
+
+async def execute_workflow_outcomes(
+    engine: Orchestrator,
+    nodes: Sequence[WorkflowTask],
+    *,
+    max_concurrency: int = 4,
+) -> dict[str, WorkflowOutcome]:
+    return await _schedule(
+        engine,
+        nodes,
+        max_concurrency=max_concurrency,
+        fail_fast=False,
+    )
+
+
+async def _schedule(
+    engine: Orchestrator,
+    nodes: Sequence[WorkflowTask],
+    *,
+    max_concurrency: int,
+    fail_fast: bool,
+) -> dict[str, WorkflowOutcome]:
     if (
         isinstance(max_concurrency, bool)
         or not isinstance(max_concurrency, int)
@@ -21,13 +66,11 @@ async def execute_workflow(
         raise ValueError("max_concurrency must be a positive integer")
 
     submitted = tuple(nodes)
-
-    # Phase 1: Validate the entire workflow.
     order = topological_order(submitted)
 
     by_id = {node.task.task_id: node for node in submitted}
 
-    # Reject previously accepted task IDs before dispatch.
+    # Reject previously accepted task identifiers.
     for task_id in order:
         try:
             engine.get_execution(task_id)
@@ -36,7 +79,6 @@ async def execute_workflow(
 
         raise DuplicateTaskError(task_id)
 
-    # Phase 2: Construct scheduling state.
     remaining = {task_id: len(by_id[task_id].depends_on) for task_id in order}
 
     successors: dict[str, list[str]] = {task_id: [] for task_id in order}
@@ -48,12 +90,47 @@ async def execute_workflow(
     ready = deque(task_id for task_id in order if remaining[task_id] == 0)
 
     running: dict[asyncio.Task[TaskResult], str] = {}
-    results: dict[str, TaskResult] = {}
+    outcomes: dict[str, WorkflowOutcome] = {}
+
+    def settle(
+        task_id: str,
+        outcome: WorkflowOutcome,
+    ) -> None:
+        pending: deque[tuple[str, WorkflowOutcome]] = deque([(task_id, outcome)])
+
+        while pending:
+            current_id, current_outcome = pending.popleft()
+
+            outcomes[current_id] = current_outcome
+
+            for successor in successors[current_id]:
+                remaining[successor] -= 1
+
+                if remaining[successor] != 0:
+                    continue
+
+                blocked_by = tuple(
+                    dependency
+                    for dependency in by_id[successor].depends_on
+                    if outcomes[dependency].status != "succeeded"
+                )
+
+                if blocked_by:
+                    pending.append(
+                        (
+                            successor,
+                            BlockedOutcome(
+                                task_id=successor,
+                                blocked_by=blocked_by,
+                            ),
+                        )
+                    )
+                else:
+                    ready.append(successor)
 
     try:
-        # Phase 3: Event-driven scheduling loop.
         while ready or running:
-            # Dispatch tasks while execution slots are available.
+            # Dispatch eligible tasks within available capacity.
             while ready and len(running) < max_concurrency:
                 task_id = ready.popleft()
 
@@ -67,27 +144,40 @@ async def execute_workflow(
             if not running:
                 break
 
-            # Wait for at least one execution to finish.
             done, _ = await asyncio.wait(
                 running,
                 return_when=asyncio.FIRST_COMPLETED,
             )
 
-            # Phase 4: Process completion events.
             for worker in done:
                 task_id = running.pop(worker)
 
-                result = worker.result()
-                results[task_id] = result
+                try:
+                    result = worker.result()
 
-                for successor in successors[task_id]:
-                    remaining[successor] -= 1
+                except Exception as exc:
+                    if fail_fast:
+                        raise
 
-                    if remaining[successor] == 0:
-                        ready.append(successor)
+                    settle(
+                        task_id,
+                        FailedOutcome(
+                            task_id=task_id,
+                            error_type=type(exc).__name__,
+                            error_message=str(exc),
+                        ),
+                    )
+
+                else:
+                    settle(
+                        task_id,
+                        SucceededOutcome(
+                            task_id=task_id,
+                            result=result,
+                        ),
+                    )
 
     finally:
-        # Phase 5: Clean up unfinished executions.
         for worker in running:
             if not worker.done():
                 worker.cancel()
@@ -98,8 +188,7 @@ async def execute_workflow(
                 return_exceptions=True,
             )
 
-    if len(results) != len(order):
+    if len(outcomes) != len(order):
         raise RuntimeError("Workflow ended with unresolved tasks")
 
-    # Return results in deterministic topological order.
-    return {task_id: results[task_id] for task_id in order}
+    return {task_id: outcomes[task_id] for task_id in order}
