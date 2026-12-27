@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from agent-kernel!")
+"""Agent Kernel: dependency-aware workflow orchestration."""

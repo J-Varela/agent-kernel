@@ -1,18 +1,18 @@
 [project]
 name = "agent-kernel"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.1.0a1"
+description = "A lightweight orchestration engine for persistent dependency-aware workflows"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { name = "Jonathan Varela", email = "99555798+J-Varela@users.noreply.github.com" }
+    { name = "Jonathan Varela" }
 ]
 requires-python = ">=3.12"
 dependencies = [
     "pydantic>=2,<3",
 ]
 
-[project.scripts]
-agent-kernel = "agent_kernel:main"
 
 [build-system]
 requires = ["uv_build>=0.12.6,<0.13.0"]
